@@ -23,7 +23,7 @@ Output:
     data/weather/raw/station_list.json.gz                 GET /api/station_list response
 
 Notes for processing: DataTime is the END of the hour and the last hour of a
-day is labelled 23:59; see assets/Readme.pdf for fields and codes. CODiS adds a
+day is labelled 23:59; see assets/codis-readme.pdf for fields and codes. CODiS adds a
 day by noon the next day, so files that would include a day not complete yet
 are not fetched (a later run fetches them).
 """
