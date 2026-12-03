@@ -1,6 +1,6 @@
-# Big Data Final Project – YouBike
+# Big Data Final Project – YouBike & Weather
 
-Historical YouBike station availability and station info for Taipei, from TDX.
+Historical YouBike station availability (TDX) and hourly weather observations (CWA CODiS) for Taipei.
 
 ## Project layout
 
@@ -11,15 +11,28 @@ Historical YouBike station availability and station info for Taipei, from TDX.
 ├── .env.example                        template for .env (TDX API key)
 ├── assets/
 │   ├── ubike.md                        YouBike dataset: columns, keys, quirks
-│   └── figures/ubike_schema.{png,pdf}  schema graph
+│   ├── weather.md                      weather dataset: columns, special values, station types
+│   ├── codis-readme.pdf                CODiS observation data description (official)
+│   ├── figures/                        schema graphs (ubike, weather, overview) .png/.pdf
+│   └── maps/                           station maps: PNG + GeoJSON (interactive on GitHub)
 ├── data/                               downloaded data (not in git, except the sample week)
-│   └── ubike/
-│       ├── availability/<City>/<start>_<end>.csv.gz
-│       └── station/<City>/<start>_<end>.csv.gz
+│   ├── ubike/
+│   │   ├── availability/<City>/<start>_<end>.csv.gz
+│   │   └── station/<City>/<start>_<end>.csv.gz
+│   └── weather/
+│       ├── stations.csv                all CODiS stations
+│       ├── <City>/<StationID>/<start>_<end>.csv.gz
+│       └── raw/                        JSON responses as received
+│           ├── station_list.json.gz
+│           └── <City>/<StationID>/<start>_<end>.json.gz
 ├── notebooks/
-│   └── ubike.ipynb                     load availability + station info -> merged_df
+│   ├── ubike.ipynb                     load availability + station info -> merged_df
+│   └── weather.ipynb                   load station list + hourly files -> weather_df
 └── scripts/
-    └── fetch_ubike.py                  download YouBike data from TDX
+    ├── fetch_ubike.py                  download YouBike data from TDX
+    ├── fetch_weather.py                download weather data from CODiS
+    ├── schema_graph.py                 draw assets/figures/*_schema.{png,pdf}
+    └── station_map.py                  draw assets/maps/ (PNG, GeoJSON) and the map in weather.md
 ```
 
 ## Setup
@@ -29,7 +42,7 @@ Historical YouBike station availability and station info for Taipei, from TDX.
    uv sync
    source .venv/bin/activate
    ```
-2. Get a TDX API key (only needed to download data). Register at https://tdx.transportdata.tw, then create a key in
+2. Get a TDX API key, needed for the YouBike data only. Register at https://tdx.transportdata.tw, then create a key in
    the member centre (會員中心 → API 金鑰). Copy `.env.example` to `.env` and fill it in:
    ```
    TDX_CLIENT_ID=your-client-id
@@ -39,36 +52,59 @@ Historical YouBike station availability and station info for Taipei, from TDX.
 
 ## Sample data
 
-The repository includes one sample week, so the notebook runs right after cloning:
+The repository includes one sample week (2025-11-30 to 2025-12-06, Taipei) of both datasets, so the notebooks run
+right after cloning:
 
 - `data/ubike/availability/Taipei/2025-11-30_2025-12-06.csv.gz` (5.6 MB)
 - `data/ubike/station/Taipei/2025-11-30_2025-12-06.csv.gz` (0.7 MB)
+- `data/weather/Taipei/<StationID>/2025-11-30_2025-12-06.csv.gz` for 15 stations, with their raw JSON, plus
+  `data/weather/stations.csv` (< 1 MB in total)
 
-The rest of `data/` is ignored by git. Download more with the fetcher below.
+The rest of `data/` is ignored by git. Download more with the fetchers below.
 
 ## Download data
 
-Run from the project root with the environment active. Fetch in 7-day batches. Files that already exist are
-skipped, so a batch can be re-run after an error. `--overwrite` downloads them again.
+Run the scripts from the project root with the environment active. Fetch in 7-day batches. Files that already
+exist are skipped, so a batch can be re-run after an error. `--overwrite` downloads them again.
 
 ```bash
+# YouBike: availability + station info, 7 days per file
 python scripts/fetch_ubike.py --start_day 2026-06-01 --end_day 2026-06-07 --days_per_file 7
+
+# Weather: every Taipei station, 7 days per file (default)
+python scripts/fetch_weather.py --start_day 2026-06-01 --end_day 2026-06-07
 ```
 
-- The free TDX tier allows 5 requests per minute, so 7 days (8 requests) take about 2 minutes.
-- The latest day available is yesterday (TDX updates daily at 08:00).
-- Other cities: `--city NewTaipei` (TDX city names). One dataset only: `--api availability` or `--api station`.
-- Run `python scripts/fetch_ubike.py --help` for all options.
+| | YouBike (`fetch_ubike.py`) | Weather (`fetch_weather.py`) |
+|---|---|---|
+| Source | TDX Historical API | CODiS (`codis.cwa.gov.tw`) |
+| Key needed | yes (`.env`) | no |
+| Speed | 5 requests/min (free tier): about 2 min per 7 days (8 requests) | 1 request/s: about 20 s per 7 days for Taipei |
+| Latest day available | yesterday (updated daily 08:00) | yesterday after 12:00, otherwise the day before |
+| Other cities | `--city NewTaipei` (TDX city names) | `--city NewTaipei` (same names) |
+| Options | `--api availability\|station`, `--sleep` | `--stations 466920 C0AH70`, `--days_per_file`, `--sleep` |
 
-**Rule for the fetcher:** it stores the data as TDX serves it. No value is changed, filled or decoded. Cleaning
-happens later, in the processing step.
+Run `python scripts/<script>.py --help` for all options.
+
+**Rule for the fetchers:** they store the data as the source serves it. The CSV may be a conversion of the
+response, but no value is changed, filled or decoded. Cleaning (missing-value codes, time fixes, unit or type
+conversions) happens later, in the processing step.
 
 ## Look at the data
 
-Open `notebooks/ubike.ipynb`, select the `bda-final` kernel, and run all cells. It loads availability and station
-info and merges them on `StationUID` into `merged_df`.
+Open a notebook in `notebooks/`, select the `bda-final` kernel, and run all cells:
+
+- `ubike.ipynb` loads availability and station info and merges them on `Date` + `StationUID` into `merged_df`.
+- `weather.ipynb` loads the station list and all hourly files into `weather_df`, and shows coverage per station.
 
 ## Dataset documentation
 
-[assets/ubike.md](assets/ubike.md) defines every column and lists the codes and quirks to handle before
-processing (e.g. `ServiceStatus` mixes the text `正常營運` and the code `2` = suspended).
+Read these before processing. They define every column and list the codes and quirks to handle:
+
+- [assets/ubike.md](assets/ubike.md): YouBike availability and station info
+- [assets/weather.md](assets/weather.md): CODiS hourly observations, special values (`-9.8` = trace rain, ...), station types
+- [assets/figures/overview_schema.png](assets/figures/overview_schema.png): how the datasets join
+- [assets/maps/taipei_stations.geojson](assets/maps/taipei_stations.geojson): map of all YouBike and weather stations
+
+The schema figures are drawn by `python scripts/schema_graph.py` (edit the table lists in the script when a
+dataset changes).
