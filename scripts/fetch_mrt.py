@@ -7,10 +7,10 @@ Examples:
 
 Two keyless sources (TDX Rail/Metro would need an API key):
 
-  trtc  Taipei Metro (TRTC) station exits, data.taipei 臺北捷運車站出入口座標
+  trtc  Taipei Metro and Circular line station exits, data.taipei 臺北捷運車站出入口座標
         (data.gov.tw/dataset/128428). The file is Big5; it is stored as
         received and converted to UTF-8 CSV without changing any value.
-        Covers TRTC only (no Circular line, light rail or Taoyuan Airport MRT).
+        Does not cover the Sanying line, light rail or Taoyuan Airport MRT.
 
   osm   OpenStreetMap via the Overpass API: every metro / light-rail station
         (railway=station|halt|tram_stop) and every subway entrance inside
