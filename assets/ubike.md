@@ -5,7 +5,7 @@ Files are the TDX CSV responses as served; nothing is cleaned. Cleaning belongs 
 
 ![YouBike schema](figures/ubike_schema.png)
 
-How it joins to the weather data: [overview](figures/overview_schema.png) and [weather.md](weather.md).
+How it joins to the weather and MRT data: [overview](figures/overview_schema.png), [weather.md](weather.md) and [mrt.md](mrt.md).
 
 ## Fetching
 
