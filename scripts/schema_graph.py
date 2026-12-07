@@ -2,9 +2,10 @@
 
 PK underlined + bold, FK italic with "(FK)"; FK arrows are orthogonal, leave the FK row (dot) and end on the
 referenced PK row (arrowhead), coloured by the referenced table. Grey dashed lines are joins without a key
-(spatial nearest station, time window). Small grey tags on the right say which CODiS station types return a column.
+(spatial nearest station, time window, name). Small grey tags on the right say which rows have a column (weather:
+CODiS station types; MRT: OSM stations only). Chinese column names need a "CJK TC" font (e.g. Noto Sans CJK TC).
 
-Run:  python scripts/schema_graph.py   ->  assets/figures/{ubike,weather,overview}_schema.{png,pdf}
+Run:  python scripts/schema_graph.py   ->  assets/figures/{ubike,weather,mrt,overview}_schema.{png,pdf}
 """
 
 from pathlib import Path
@@ -13,7 +14,7 @@ import matplotlib
 
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
-from matplotlib.font_manager import FontProperties
+from matplotlib.font_manager import FontProperties, fontManager
 from matplotlib.patches import Polygon, Rectangle
 from matplotlib.textpath import TextToPath
 
@@ -101,12 +102,35 @@ TABLES = {
         ("extend.mainPic", "", ""),
         ("log", "", ""),
     ],
+    "TrtcExits": [
+        ("項次", "pk", ""),
+        ("出入口名稱", "", ""),
+        ("出入口編號", "", ""),
+        ("緯度", "", ""),
+        ("經度", "", ""),
+        ("是否為無障礙用", "", ""),
+    ],
+    "MrtOsm": [
+        ("osm_type", "pk", ""),
+        ("osm_id", "pk", ""),
+        ("name", "", ""),
+        ("lat", "", ""),
+        ("lon", "", ""),
+        ("railway", "", ""),
+        ("ref", "", ""),
+        ("station", "", "stations"),
+        ("operator", "", "stations"),
+        ("network", "", "stations"),
+        ("+ every other OSM tag", "note", ""),
+    ],
 }
 TITLES = {
     "BikeAvailability": "availability/<City>/*.csv.gz",
     "BikeStation": "station/<City>/*.csv.gz",
     "WeatherHourly": "<City>/<StationID>/*.csv.gz",
     "WeatherStations": "stations.csv",
+    "TrtcExits": "trtc_exits.csv",
+    "MrtOsm": "osm.csv",
 }
 COLOR = {
     "BikeStation": "#2f855a",
@@ -117,16 +141,23 @@ JOIN_COLOR = "#718096"
 # (src table, src column, dst table, dst column, kind, label)
 FK_UBIKE = [("BikeAvailability", "StationUID", "BikeStation", "StationUID", "fk", "")]
 FK_WEATHER = [("WeatherHourly", "StationID", "WeatherStations", "stationID", "fk", "")]
+JOIN_MRT = [("TrtcExits", "出入口名稱", "MrtOsm", "name", "join", "by name")]
 JOINS = [
     ("BikeStation", "PositionLat", "WeatherStations", "latitude", "join", "nearest station"),
     ("BikeStation", "PositionLon", "WeatherStations", "longitude", "join", ""),
     ("BikeAvailability", "SrcUpdateTime", "WeatherHourly", "DataTime", "join", "hour ending at DataTime"),
+    ("BikeStation", "PositionLat", "TrtcExits", "緯度", "join", "nearest exit"),
+    ("BikeStation", "PositionLon", "TrtcExits", "經度", "join", ""),
+    ("BikeStation", "PositionLat", "MrtOsm", "lat", "join", "nearest"),
+    ("BikeStation", "PositionLon", "MrtOsm", "lon", "join", ""),
 ]
+# name: (columns left to right, edges, title); a column is a table or a list of tables stacked top to bottom
 FIGURES = {
     "ubike_schema": (["BikeAvailability", "BikeStation"], FK_UBIKE, "YouBike (TDX historical)  data/ubike/"),
     "weather_schema": (["WeatherHourly", "WeatherStations"], FK_WEATHER, "Weather (CWA CODiS)  data/weather/"),
+    "mrt_schema": (["TrtcExits", "MrtOsm"], JOIN_MRT, "MRT (data.taipei, OpenStreetMap)  data/mrt/"),
     "overview_schema": (
-        ["BikeAvailability", "BikeStation", "WeatherStations", "WeatherHourly"],
+        [["BikeAvailability", "TrtcExits", "MrtOsm"], "BikeStation", "WeatherStations", "WeatherHourly"],
         FK_UBIKE + FK_WEATHER + JOINS,
         "Datasets and how they join",
     ),
@@ -135,8 +166,9 @@ FIGURES = {
 # ================================================================ geometry
 RH, HEAD, SUB = 0.36, 0.44, 0.30
 GAP = 2.6
+VGAP = 0.6  # between stacked tables
 TOP_LANE = 1.1
-FONT = "DejaVu Sans"
+FONT = ["DejaVu Sans"] + sorted({f.name for f in fontManager.ttflist if "Sans CJK TC" in f.name})[:1]
 AH = 0.09
 SCALE = 0.62  # inches per data unit (axes fill the figure, aspect equal)
 _T2P = TextToPath()
@@ -174,42 +206,51 @@ def height(t):
 
 class Layout:
     def __init__(self, order):
-        self.order = order
-        self.x, x = {}, 0.0
-        for t in order:
-            self.x[t] = x
-            x += width(t) + GAP
+        self.columns = [[c] if isinstance(c, str) else c for c in order]
+        self.tables = [t for col in self.columns for t in col]
+        self.col = {t: i for i, col in enumerate(self.columns) for t in col}
+        self.x, self.w, self.top, x = {}, {}, {}, 0.0
+        for col in self.columns:
+            w, y = max(width(t) for t in col), 0.0
+            for t in col:
+                self.x[t], self.w[t], self.top[t] = x, w, y
+                y -= height(t) + VGAP
+            x += w + GAP
         self.right_edge = x - GAP
+        self.bottom = min(self.top[t] - height(t) for t in self.tables)
 
     def left(self, t):
         return self.x[t]
 
     def right(self, t):
-        return self.x[t] + width(t)
+        return self.x[t] + self.w[t]
 
     def row_y(self, t, c):
         i = [n for n, _, _ in TABLES[t]].index(c)
-        return -HEAD - SUB - RH * (i + 0.5)
+        return self.top[t] - HEAD - SUB - RH * (i + 0.5)
 
     def route(self, edges):
-        """Orthogonal paths; adjacent tables use the gap between them, others go over the top (left to right)."""
+        """Orthogonal paths; adjacent columns use the gap between them, others go over the top (left to right).
+
+        Edges in a gap that leave from the same row share one vertical lane and branch off it."""
         lanes: dict[tuple, list] = {}
         for e in edges:
             src, _, dst, _, _, _ = e
-            i, j = self.order.index(src), self.order.index(dst)
+            i, j = self.col[src], self.col[dst]
             gap = min(i, j) if abs(i - j) == 1 else ("top", i, j)
             lanes.setdefault(gap, []).append(e)
         paths = {}
         for gap, es in lanes.items():
+            starts = list(dict.fromkeys(e[:2] for e in es))
             for k, e in enumerate(es):
                 src, sc, dst, dc, _, _ = e
                 ys, yd = self.row_y(src, sc), self.row_y(dst, dc)
                 if not isinstance(gap, tuple):
-                    a = self.right(self.order[gap])
-                    b = self.left(self.order[gap + 1])
-                    lx = a + (b - a) * (k + 1) / (len(es) + 1)
-                    sx = self.right(src) if self.order.index(src) == gap else self.left(src)
-                    dx = self.left(dst) if self.order.index(dst) == gap + 1 else self.right(dst)
+                    a = self.right(self.columns[gap][0])
+                    b = self.left(self.columns[gap + 1][0])
+                    lx = a + (b - a) * (starts.index(e[:2]) + 1) / (len(starts) + 1)
+                    sx = self.right(src) if self.col[src] == gap else self.left(src)
+                    dx = self.left(dst) if self.col[dst] == gap + 1 else self.right(dst)
                     paths[e] = [(sx, ys), (lx, ys), (lx, yd), (dx, yd)]
                 else:
                     # leave and enter on the outer sides so the line crosses no FK arrow in the gaps
@@ -224,10 +265,9 @@ class Layout:
 def draw(name, order, edges, title):
     L = Layout(order)
     paths = L.route(edges)
-    bottom = -max(height(t) for t in order)
     has_top = any(len(p) > 4 for p in paths.values())
     x0, x1 = -0.8, L.right_edge + 0.8
-    y0, y1 = bottom - 0.5, (TOP_LANE + 0.9) if has_top else 0.9
+    y0, y1 = L.bottom - 0.5, (TOP_LANE + 0.9) if has_top else 0.9
     fig = plt.figure(figsize=((x1 - x0) * SCALE, (y1 - y0) * SCALE))
     ax = fig.add_axes((0, 0, 1, 1))
     ax.set_aspect("equal")
@@ -242,18 +282,18 @@ def draw(name, order, edges, title):
     def extent(txt):
         return txt.get_window_extent(renderer).transformed(ax.transData.inverted())
 
-    for t in order:
-        l, w, h = L.left(t), width(t), height(t)
-        ax.add_patch(Rectangle((l, -h), w, h, fc="white", ec="#2d3748", lw=1.3, zorder=3))
-        ax.add_patch(Rectangle((l, -HEAD), w, HEAD, fc="#2d3748" if t in COLOR else "#4a5568",
+    for t in L.tables:
+        l, w, h, top = L.left(t), L.w[t], height(t), L.top[t]
+        ax.add_patch(Rectangle((l, top - h), w, h, fc="white", ec="#2d3748", lw=1.3, zorder=3))
+        ax.add_patch(Rectangle((l, top - HEAD), w, HEAD, fc="#2d3748" if t in COLOR else "#4a5568",
                                ec="#2d3748", lw=1.3, zorder=4))
-        ax.text(l + w / 2, -HEAD / 2, t, ha="center", va="center", color="white", fontsize=12,
+        ax.text(l + w / 2, top - HEAD / 2, t, ha="center", va="center", color="white", fontsize=12,
                 fontweight="bold", family=FONT, zorder=5)
-        ax.add_patch(Rectangle((l, -HEAD - SUB), w, SUB, fc="#edf2f7", ec="#2d3748", lw=1.0, zorder=4))
-        ax.text(l + w / 2, -HEAD - SUB / 2, TITLES[t], ha="center", va="center", color="#4a5568", fontsize=8.5,
+        ax.add_patch(Rectangle((l, top - HEAD - SUB), w, SUB, fc="#edf2f7", ec="#2d3748", lw=1.0, zorder=4))
+        ax.text(l + w / 2, top - HEAD - SUB / 2, TITLES[t], ha="center", va="center", color="#4a5568", fontsize=8.5,
                 family="DejaVu Sans Mono", zorder=5)
         for i, (c, role, tag) in enumerate(TABLES[t]):
-            y, x = -HEAD - SUB - RH * (i + 0.5), l + 0.12
+            y, x = top - HEAD - SUB - RH * (i + 0.5), l + 0.12
             if role in ("pk", "pkfk"):
                 kw = dict(fontweight="bold", style="italic" if role == "pkfk" else "normal")
                 txt = ax.text(x, y, c, va="center", fontsize=11, family=FONT, zorder=5, **kw)
@@ -293,7 +333,8 @@ def draw(name, order, edges, title):
                     lx, ly, va = (pts[2][0] + pts[3][0]) / 2, pts[2][1] + 0.12, "bottom"
                     ha = "center"
                 else:  # label above the upper horizontal segment, next to the destination
-                    lx, ly, va, ha = pts[3][0] - 0.1, pts[3][1] + 0.08, "bottom", "right"
+                    d = 1 if pts[3][0] > pts[2][0] else -1
+                    lx, ly, va, ha = pts[3][0] - d * 0.1, pts[3][1] + 0.08, "bottom", "right" if d > 0 else "left"
                 ax.text(lx, ly, label, ha=ha, va=va, fontsize=9, style="italic", color=JOIN_COLOR,
                         family=FONT, zorder=6, bbox=dict(fc="white", ec="none", pad=1.0))
 
