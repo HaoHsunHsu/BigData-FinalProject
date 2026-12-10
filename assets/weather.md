@@ -7,7 +7,8 @@ to the processing step.
 
 ![Weather schema](figures/weather_schema.png)
 
-How it joins to the YouBike data: [overview](figures/overview_schema.png) and [ubike.md](ubike.md).
+How it joins to the YouBike data: [overview](figures/overview_schema.png) and [ubike.md](ubike.md). Forecasts of
+the same variables: [weather_forecast.md](weather_forecast.md).
 
 ## Fetching
 
