@@ -10,4 +10,5 @@ dependencies = [
     "pyarrow>=26.0.1",
     "python-dotenv>=1.2.4",
     "requests>=2.34.2",
+    "shapely>=2.2.0",
 ]
