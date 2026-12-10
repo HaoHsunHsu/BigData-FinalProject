@@ -45,6 +45,9 @@ The raw files are never changed. Run from the project root:
 """
 
 import argparse
+import gzip
+import json
+import math
 import re
 import shutil
 import sys
@@ -58,6 +61,13 @@ import pyarrow as pa
 import pyarrow.compute as pc
 import pyarrow.csv as pv
 import pyarrow.parquet as pq
+import shapely
+from shapely import STRtree
+from shapely.geometry import LineString, Point, Polygon
+from shapely.ops import polygonize, unary_union
+from shapely.validation import make_valid
+
+from fetch_weather_forecast import DEFAULT_BBOX as FC_BBOX, DEFAULT_STEP as FC_STEP, grid_points
 
 ROOT = Path(__file__).resolve().parent.parent
 DATA_DIR = ROOT / "data"
@@ -271,7 +281,269 @@ def build_mrt_station(data_dir: Path, out_dir: Path, city: str, limit: int | Non
           f"emergency entrances -> {out}")
 
 
-BUILDERS = {"bike_availability": build_bike_availability, "mrt_station": build_mrt_station}
+# ---------------------------------------------------------------- bike_station
+
+STATION_KEEP = ["StationUID", "StationID", "StationNameZh_tw", "StationNameEn", "StationAddressZh_tw",
+                "PositionLat", "PositionLon", "BikesCapacity"]
+SCHOOL_LEVELS = ("university", "high_school", "junior_high", "elementary", "special")
+# OSM features tagged school/university/college that are not places students go to study (checked 2026-12-10)
+SCHOOL_EXCLUDE = re.compile(r"研究中心|(?<!神學)研究院|農場|公辦都更|植物教學醫院|司法官學院|訓練班|幹訓所|社區大學|^慎重402$")
+LEVEL_RULES = [  # (regex on the name, levels); a school gets every level whose rule matches
+    (re.compile(r"啟明|啟聰|特教|特殊教育"), ("special",)),
+    (re.compile(r"美國學校|日僑|韓國學校|歐洲學校|外僑|國際學校"), ("elementary", "junior_high", "high_school")),
+    (re.compile(r"再興學校"), ("elementary", "junior_high", "high_school")),
+    (re.compile(r"中小學|國中小"), ("elementary", "junior_high")),
+    (re.compile(r"國小|國民小學|小學|實小|附小"), ("elementary",)),
+    (re.compile(r"國中|國民中學"), ("junior_high",)),
+    (re.compile(r"高中|高級中學|高級中等|高工|高商|高職|商工|工商|家商|商職|工農|護家|女中|女高|海事|藝校|餐飲學校|"
+                r"演藝學園|高級.*職業"), ("high_school",)),
+    # 完全中學 / 附中 / plain 中學 teach junior and senior high; 高級中學 and 國民中學 are matched above
+    (re.compile(r"完全中學|實驗中學|實中|附中|(?<!高級)(?<!國民)中學"), ("junior_high", "high_school")),
+    (re.compile(r"大學|學院|專科學校|護校|神學院|研習所"), ("university",)),
+]
+WEATHER_MAX_ALTITUDE_M = 400
+M_PER_DEG_LAT = 110_574
+M_PER_DEG_LON = 111_320 * math.cos(math.radians(25.05))  # local metric projection, Taipei; error < 0.5 % here
+
+
+def to_xy(lat, lon):
+    return np.asarray(lon, dtype=float) * M_PER_DEG_LON, np.asarray(lat, dtype=float) * M_PER_DEG_LAT
+
+
+def school_levels(name: str, amenity: str) -> tuple[str, ...]:
+    levels = []
+    for rx, lv in LEVEL_RULES:
+        if rx.search(name):
+            levels += [x for x in lv if x not in levels]
+    if not levels and amenity in ("university", "college"):
+        levels = ["university"]
+    if "special" in levels:  # 特教 schools teach several ages but form their own group
+        levels = ["special"]
+    return tuple(levels)
+
+
+def element_geometry(e: dict):
+    """Shapely geometry in metres: polygon(s) for ways/relations, a point for nodes."""
+    def ring(geom):
+        x, y = to_xy([p["lat"] for p in geom], [p["lon"] for p in geom])
+        return list(zip(x, y))
+    if e["type"] == "node":
+        return Point(*ring([e])[0])
+    if e["type"] == "way":
+        pts = ring(e["geometry"])
+        return Polygon(pts) if len(pts) >= 4 and pts[0] == pts[-1] else None
+    lines = {"outer": [], "inner": []}
+    for m in e.get("members", []):
+        if m.get("type") == "way" and m.get("geometry"):
+            lines["inner" if m.get("role") == "inner" else "outer"].append(LineString(ring(m["geometry"])))
+    outer = unary_union(list(polygonize(unary_union(lines["outer"])))) if lines["outer"] else None
+    if outer is None or outer.is_empty:
+        return None
+    if lines["inner"]:
+        outer = outer.difference(unary_union(list(polygonize(unary_union(lines["inner"])))))
+    return make_valid(outer)
+
+
+OFFICIAL_LEVELS = {"國小": "elementary", "國中": "junior_high", "高級中等學校": "high_school", "特教學校": "special"}
+NAME_NORMALISE = [  # applied in order to both OSM and official names before matching
+    ("國民小學", "國小"), ("國民中學", "國中"), ("實驗高級中學", "實中"), ("女子高級中學", "女中"), ("高級中學", "高中"),
+    ("高級中等學校", "高中"), ("實驗中學", "實中"), ("實驗國小", "實小"), ("實驗小學", "實小"),
+    ("高級商業職業學校", "高商"), ("特殊教育學校", "特教學校"),
+]
+# OSM names no rule can reach -> official names (after normalising); checked by hand against both lists
+SCHOOL_ALIASES = {
+    "第一女中": ["北一女中"], "再興學校": ["再興中學", "再興國小"], "靜心中小學": ["靜心高中"],
+    "喬治商職": ["喬治高職"], "立人國際國中小": ["立人國中", "立人國小"], "台北啟明學校": ["啟明學校"],
+    "台北啟聰學校": ["啟聰學校"], "國北教大實小": ["台北教育大學附小"], "北市大附小": ["大學附小"],
+}
+TYPE_SUFFIX = r"(國小|國中|高中|中學|女中|實中|實小|高工|高商|高職|家商|工商|商工|特教學校|學校)$"
+SUFFIX_KIND = {"國小": "primary", "實小": "primary", "國中": "junior"}  # every other suffix: "secondary"
+
+
+def suffix_kind(key: str) -> str | None:
+    m = re.search(TYPE_SUFFIX, key)
+    return None if not m else SUFFIX_KIND.get(m.group(1), "secondary")
+
+
+def school_key(name: str) -> str:
+    n = name.replace("臺", "台").replace("（", "(").replace("）", ")").replace("\u3000", "").replace(" ", "")
+    n = re.sub(r"\((國中部|國小部)\)$|附設高職部$", "", n)
+    n = re.sub(r"^(台北市立|台北市|新北市立|新北市|國立|市立|私立|天主教)+", "", n)
+    if re.match(r"^..區.+(國小|國民小學|國中|國民中學)$", n):  # 臺北市大安區龍安國民小學
+        n = n[3:]
+    for a, b in NAME_NORMALISE:
+        n = n.replace(a, b)
+    return re.sub(r"(?<![實國中])小學$", "國小", n)  # 新民小學 -> 新民國小
+
+
+def official_school_levels(data_dir: Path):
+    """Levels per normalised official name, and a matcher for OSM names (Taipei schools only)."""
+    path = data_dir / "school" / "taipei_codes.csv"
+    if not path.exists():
+        raise FileNotFoundError(f"{path} missing; run scripts/fetch_school.py --sources taipei")
+    off = pd.read_csv(path, dtype=str)
+    off = off[off["學層別"].isin(OFFICIAL_LEVELS)]
+    by_key = off.assign(key=off["學校名稱"].map(school_key), level=off["學層別"].map(OFFICIAL_LEVELS)) \
+                .groupby("key")["level"].apply(set).to_dict()
+    by_stem: dict[str, list[str]] = {}
+    for k in by_key:
+        by_stem.setdefault(re.sub(TYPE_SUFFIX, "", k), []).append(k)
+
+    def match(name: str, rule_levels: tuple[str, ...]) -> tuple[set | None, str, list[str]]:
+        k = school_key(name)
+        if k in SCHOOL_ALIASES:
+            keys = SCHOOL_ALIASES[k]
+            return set().union(*(by_key[x] for x in keys)), "alias", keys
+        if k in by_key:
+            return by_key[k], "exact", [k]
+        # same stem, e.g. 建國中學 ~ 建國高中, only if the levels agree with the OSM name (新興國小 is not 新興國中)
+        # and the kind of name agrees (復興國小 is not 復興實中, even though 復興實中 has a 國小部)
+        kind = suffix_kind(k)
+        cands = [c for c in by_stem.get(re.sub(TYPE_SUFFIX, "", k), [])
+                 if by_key[c] & set(rule_levels) and (kind is None or suffix_kind(c) in (None, kind))]
+        if len(cands) == 1:
+            return by_key[cands[0]], "stem", cands
+        return None, "none", []
+
+    return by_key, match
+
+
+def load_schools(data_dir: Path) -> pd.DataFrame:
+    raws = sorted((data_dir / "school" / "raw").glob("osm_*.json.gz"))
+    if not raws:
+        raise FileNotFoundError("no data/school/raw/osm_*.json.gz; run scripts/fetch_school.py")
+    with gzip.open(raws[-1]) as f:
+        elements = json.load(f)["elements"]
+    by_key, match = official_school_levels(data_dir)
+    rows, excluded, unclassified, how, used = [], [], [], {}, set()
+    for e in elements:
+        tags = e.get("tags", {})
+        name = tags.get("name") or tags.get("name:zh") or ""
+        if SCHOOL_EXCLUDE.search(name):
+            excluded.append(name)
+            continue
+        levels = school_levels(name, tags.get("amenity", ""))
+        official, kind, keys = match(name, levels)
+        how[kind] = how.get(kind, 0) + 1
+        if official:  # the official list decides K-12 levels; a university stays a university too
+            used.update(keys)
+            levels = tuple(sorted(official | ({"university"} & set(levels))))
+        if not levels:
+            unclassified.append(name or f"<no name> {e['type']} {e['id']}")
+            continue
+        geom = element_geometry(e)
+        if geom is None or geom.is_empty:
+            unclassified.append(f"{name} (no geometry)")
+            continue
+        for lv in levels:
+            rows.append({"name": name, "level": lv, "geometry": geom,
+                         "area_m2": geom.area if geom.geom_type != "Point" else np.nan})
+    print(f"  schools from {raws[-1].name}: {len(elements)} elements, {len(excluded)} excluded {sorted(excluded)}")
+    print(f"  not classified ({len(unclassified)}): {sorted(unclassified)}")
+    print(f"  levels from the official Taipei list: {how}; official schools not found in OSM "
+          f"({len(set(by_key) - used)}): {sorted(set(by_key) - used)}")
+    df = pd.DataFrame(rows)
+    print("  per level:", df["level"].value_counts().to_dict())
+    return df
+
+
+def station_versions(data_dir: Path, city: str) -> pd.DataFrame:
+    """One row per run of identical station attributes; valid_from / valid_to are inclusive dates."""
+    frames = []
+    for f in sorted((data_dir / "ubike" / "station" / city).glob("*.csv.gz")):
+        d = pd.read_csv(f, dtype=str, keep_default_na=False, encoding="utf-8-sig")
+        if "Date" not in d:  # single-day files have no Date column
+            d["Date"] = file_dates(f)[0].isoformat()
+        frames.append(d[["Date", *STATION_KEEP]])
+    d = pd.concat(frames, ignore_index=True).drop_duplicates().sort_values(["StationUID", "Date"])
+    changed = (d[STATION_KEEP] != d.groupby("StationUID")[STATION_KEEP].shift()).any(axis=1)
+    d["version"] = changed.groupby(d["StationUID"]).cumsum()
+    v = d.groupby(["StationUID", "version"], as_index=False).agg(
+        **{c: (c, "first") for c in STATION_KEEP if c != "StationUID"},
+        valid_from=("Date", "min"), valid_to=("Date", "max"))
+    v["PositionLat"] = v["PositionLat"].astype(float)
+    v["PositionLon"] = v["PositionLon"].astype(float)
+    v["BikesCapacity"] = v["BikesCapacity"].astype("int16")
+    v["valid_from"] = pd.to_datetime(v["valid_from"]).dt.date
+    v["valid_to"] = pd.to_datetime(v["valid_to"]).dt.date
+    return v.drop(columns="version")
+
+
+def nearest_points(lat, lon, plat, plon):
+    d = haversine_m(np.asarray(lat)[:, None], np.asarray(lon)[:, None], np.asarray(plat)[None, :], np.asarray(plon)[None, :])
+    return d.argmin(axis=1), d.min(axis=1), d
+
+
+def build_bike_station(data_dir: Path, out_dir: Path, city: str, limit: int | None) -> None:
+    st = station_versions(data_dir, city)
+    lat, lon = st["PositionLat"].to_numpy(), st["PositionLon"].to_numpy()
+    print(f"  {st['StationUID'].nunique()} stations, {len(st)} versions "
+          f"({(st.groupby('StationUID').size() > 1).sum()} stations change)")
+
+    # MRT: nearest exit, and distinct stations with an exit within 500 m
+    mrt_path = out_dir / "mrt_station.parquet"
+    if not mrt_path.exists():
+        raise FileNotFoundError(f"{mrt_path} missing; run --outputs mrt_station first")
+    mrt = pd.read_parquet(mrt_path)
+    i, dist, d = nearest_points(lat, lon, mrt["exit_lat"], mrt["exit_lon"])
+    st["mrt_station_name"] = mrt["station_name"].to_numpy()[i]
+    st["mrt_exit_name"] = mrt["exit_name"].to_numpy()[i]
+    st["mrt_distance_m"] = dist.round(1)
+    names = mrt["station_name"].to_numpy()
+    st["mrt_stations_500m"] = [len(set(names[row <= 500])) for row in d]
+    st["mrt_stations_500m"] = st["mrt_stations_500m"].astype("int16")
+
+    # schools: distance to the campus outline (0 inside), per level and nearest of any level
+    schools = load_schools(data_dir)
+    x, y = to_xy(lat, lon)
+    pts = shapely.points(x, y)
+    best = pd.DataFrame(index=st.index)
+    for lv in SCHOOL_LEVELS:
+        s = schools[schools["level"] == lv].reset_index(drop=True)
+        tree = STRtree(s["geometry"].to_numpy())
+        pairs, dists = tree.query_nearest(pts, return_distance=True, all_matches=True)
+        cand = pd.DataFrame({"row": pairs[0], "school": pairs[1], "dist": dists})
+        cand["area"] = s["area_m2"].to_numpy()[cand["school"]]
+        cand = cand.sort_values(["row", "area"], na_position="last").drop_duplicates("row")  # ties: smallest campus
+        cand = cand.set_index("row").reindex(range(len(st)))
+        st[f"{lv}_name"] = s["name"].to_numpy()[cand["school"].to_numpy()]
+        st[f"{lv}_distance_m"] = cand["dist"].round(1).to_numpy()
+        st[f"in_{lv}"] = cand["dist"].to_numpy() == 0
+        st[f"{lv}_area_m2"] = cand["area"].round(0).to_numpy()
+        best[lv] = st[f"{lv}_distance_m"]
+    tie_area = np.column_stack([st[f"{lv}_area_m2"].fillna(np.inf) for lv in SCHOOL_LEVELS])
+    dist_all = best.to_numpy()
+    order = [sorted(range(len(SCHOOL_LEVELS)), key=lambda k: (dist_all[r, k], tie_area[r, k]))[0] for r in range(len(st))]
+    st["school_level"] = [SCHOOL_LEVELS[k] for k in order]
+    st["school_name"] = [st.at[st.index[r], f"{SCHOOL_LEVELS[k]}_name"] for r, k in enumerate(order)]
+    st["school_distance_m"] = dist_all[np.arange(len(st)), order]
+
+    # weather: nearest of 466920 + low-altitude C0 stations in service
+    ws = pd.read_csv(data_dir / "weather" / "stations.csv", dtype=str)
+    ws = ws[(ws["countryName"] == {"Taipei": "臺北市"}.get(city, city)) & ws["stationEndDate"].isna()]
+    ws = ws[(ws["stationID"] == "466920")
+            | (ws["stationID"].str.startswith("C0") & (ws["altitude"].astype(float) <= WEATHER_MAX_ALTITUDE_M))]
+    i, dist, _ = nearest_points(lat, lon, ws["latitude"].astype(float), ws["longitude"].astype(float))
+    st["weather_station_id"] = ws["stationID"].to_numpy()[i]
+    st["weather_station_name"] = ws["stationName"].to_numpy()[i]
+    st["weather_distance_m"] = dist.round(1)
+    print(f"  weather stations used: {sorted(ws['stationID'])}")
+
+    # forecast: nearest requested grid point of scripts/fetch_weather_forecast.py
+    grid = np.array(grid_points(FC_BBOX, FC_STEP))
+    i, dist, _ = nearest_points(lat, lon, grid[:, 0], grid[:, 1])
+    st["forecast_lat"], st["forecast_lon"] = grid[i, 0], grid[i, 1]
+    st["forecast_distance_m"] = dist.round(1)
+
+    st = st.sort_values(["StationUID", "valid_from"]).reset_index(drop=True)
+    out = out_dir / "bike_station.parquet"
+    out.parent.mkdir(parents=True, exist_ok=True)
+    st.to_parquet(out, index=False, compression=COMPRESSION)
+    print(f"bike_station: {len(st)} rows, {st.shape[1]} columns -> {out}")
+
+
+BUILDERS = {"bike_availability": build_bike_availability, "mrt_station": build_mrt_station,
+            "bike_station": build_bike_station}
 
 
 def main() -> int:
