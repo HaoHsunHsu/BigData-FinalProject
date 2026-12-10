@@ -1,7 +1,7 @@
-# Big Data Final Project – YouBike, Weather & MRT
+# Big Data Final Project – YouBike, Weather, Forecasts & MRT
 
-Historical YouBike station availability (TDX) and hourly weather observations (CWA CODiS) for Taipei, plus MRT
-station and exit locations (data.taipei, OpenStreetMap).
+Historical YouBike station availability (TDX), hourly weather observations (CWA CODiS) and archived hourly weather
+forecasts (ECMWF IFS via Open-Meteo) for Taipei, plus MRT station and exit locations (data.taipei, OpenStreetMap).
 
 ## Project layout
 
@@ -13,6 +13,7 @@ station and exit locations (data.taipei, OpenStreetMap).
 ├── assets/
 │   ├── ubike.md                        YouBike dataset: columns, keys, quirks
 │   ├── weather.md                      weather dataset: columns, special values, station types
+│   ├── weather_forecast.md             forecast dataset: model choice, columns, which run is available at t
 │   ├── mrt.md                          MRT dataset: sources, coverage, columns, quirks
 │   ├── codis-readme.pdf                CODiS observation data description (official)
 │   ├── figures/                        schema graphs (ubike, weather, mrt, overview) .png/.pdf
@@ -25,20 +26,25 @@ station and exit locations (data.taipei, OpenStreetMap).
 │   │   ├── trtc_exits.csv              Taipei Metro and Circular line exits
 │   │   ├── osm.csv                     stations and entrances of all MRT systems
 │   │   └── raw/                        downloads as received, per fetch date
-│   └── weather/
-│       ├── stations.csv                all CODiS stations
-│       ├── <City>/<StationID>/<start>_<end>.csv.gz
-│       └── raw/                        JSON responses as received
-│           ├── station_list.json.gz
-│           └── <City>/<StationID>/<start>_<end>.json.gz
+│   ├── weather/
+│   │   ├── stations.csv                all CODiS stations
+│   │   ├── <City>/<StationID>/<start>_<end>.csv.gz
+│   │   └── raw/                        JSON responses as received
+│   │       ├── station_list.json.gz
+│   │       └── <City>/<StationID>/<start>_<end>.json.gz
+│   └── weather_forecast/
+│       ├── ecmwf_ifs/<YYYY-MM>/<run>.csv.gz      one model run (e.g. 2026-08-10T00Z): 20 points x 24 h
+│       └── raw/ecmwf_ifs/<YYYY-MM>/<run>.json.gz JSON responses as received
 ├── notebooks/
 │   ├── mrt.ipynb                       check and map the MRT files, preview distance-to-MRT features
 │   ├── ubike.ipynb                     load availability + station info -> merged_df
-│   └── weather.ipynb                   load station list + hourly files -> weather_df
+│   ├── weather.ipynb                   load station list + hourly files -> weather_df
+│   └── weather_forecast.ipynb          load forecast runs, pick the run available at t, compare with CODiS
 └── scripts/
     ├── fetch_mrt.py                    download MRT locations from data.taipei and OpenStreetMap
     ├── fetch_ubike.py                  download YouBike data from TDX
     ├── fetch_weather.py                download weather data from CODiS
+    ├── fetch_weather_forecast.py       download ECMWF IFS forecast runs from Open-Meteo
     ├── schema_graph.py                 draw assets/figures/*_schema.{png,pdf}
     └── station_map.py                  draw assets/maps/ (PNG, GeoJSON) and the map in weather.md
 ```
@@ -69,13 +75,15 @@ snapshot of 2026-12-04, so the notebooks run right after cloning:
   `data/weather/stations.csv` (< 1 MB in total)
 - `data/mrt/trtc_exits.csv` and `data/mrt/osm.csv` (0.2 MB in total)
 
-The rest of `data/` is ignored by git. Download more with the fetchers below.
+The forecast runs are not included (`weather_forecast.ipynb` needs them): fetch them as below. The rest of
+`data/` is ignored by git. Download more with the fetchers below.
 
 ## Download data
 
 Run the scripts from the project root with the environment active. Fetch YouBike and weather data in 7-day
 batches. Files that already exist are skipped, so a batch can be re-run after an error. `--overwrite` downloads
-them again. The MRT data is static: fetch it once. Each run replaces its two CSVs.
+them again. The MRT data is static: fetch it once. Each run replaces its two CSVs. Forecast runs are rate-limited:
+one session fetches about 450 runs (about 2 hours), then run the same command again the next day to continue.
 
 ```bash
 # YouBike: availability + station info, 7 days per file
@@ -84,18 +92,21 @@ python scripts/fetch_ubike.py --start_day 2026-06-01 --end_day 2026-06-07 --days
 # Weather: every Taipei station, 7 days per file (default)
 python scripts/fetch_weather.py --start_day 2026-06-01 --end_day 2026-06-07
 
+# Weather forecasts: every ECMWF IFS run (00/06/12/18 UTC) in the range, one file per run
+python scripts/fetch_weather_forecast.py --start_day 2025-11-29 --end_day 2026-12-08
+
 # MRT: station and exit locations (no key, no dates)
 python scripts/fetch_mrt.py
 ```
 
-| | YouBike (`fetch_ubike.py`) | Weather (`fetch_weather.py`) |
-|---|---|---|
-| Source | TDX Historical API | CODiS (`codis.cwa.gov.tw`) |
-| Key needed | yes (`.env`) | no |
-| Speed | 5 requests/min (free tier): about 2 min per 7 days (8 requests) | 1 request/s: about 20 s per 7 days for Taipei |
-| Latest day available | yesterday (updated daily 08:00) | yesterday after 12:00, otherwise the day before |
-| Other cities | `--city NewTaipei` (TDX city names) | `--city NewTaipei` (same names) |
-| Options | `--api availability\|station`, `--sleep` | `--stations 466920 C0AH70`, `--days_per_file`, `--sleep` |
+| | YouBike (`fetch_ubike.py`) | Weather (`fetch_weather.py`) | Forecast (`fetch_weather_forecast.py`) |
+|---|---|---|---|
+| Source | TDX Historical API | CODiS (`codis.cwa.gov.tw`) | Open-Meteo Single Runs API, ECMWF IFS 9 km |
+| Key needed | yes (`.env`) | no | no |
+| Speed | 5 requests/min (free tier): about 2 min per 7 days (8 requests) | 1 request/s: about 20 s per 7 days for Taipei | 1 request per run every 15 s, at most 450 per session (free limit 10,000 calls/day): about 4 days for a year |
+| Range available | Taipei from 2023-12/2024-01, up to yesterday (updated daily 08:00) | up to yesterday after 12:00, otherwise the day before | runs from 2024-03-14, up to the latest published run (about 6 h after its start) |
+| Other cities | `--city NewTaipei` (TDX city names) | `--city NewTaipei` (same names) | `--bbox S W N E` (default: Taipei YouBike area) |
+| Options | `--api availability\|station`, `--sleep` | `--stations 466920 C0AH70`, `--days_per_file`, `--sleep` | `--runs`, `--forecast_hours`, `--variables`, `--max_requests` |
 
 Run `python scripts/<script>.py --help` for all options.
 
@@ -109,6 +120,9 @@ Open a notebook in `notebooks/`, select the `bda-final` kernel, and run all cell
 
 - `ubike.ipynb` loads availability and station info and merges them on `Date` + `StationUID` into `merged_df`.
 - `weather.ipynb` loads the station list and all hourly files into `weather_df`, and shows coverage per station.
+- `weather_forecast.ipynb` loads all forecast runs, shows the grid points, builds the forecast "available at
+  time t" (`forecast_at`, zero latency and realistic delay), and compares forecasts with CODiS by lead time
+  (needs CODiS files for the forecast period).
 - `mrt.ipynb` loads the MRT stations and exits, checks them, maps them with the YouBike stations, and previews the
   distance-to-MRT features.
 
@@ -118,6 +132,8 @@ Read these before processing. They define every column and list the codes and qu
 
 - [assets/ubike.md](assets/ubike.md): YouBike availability and station info
 - [assets/weather.md](assets/weather.md): CODiS hourly observations, special values (`-9.8` = trace rain, ...), station types
+- [assets/weather_forecast.md](assets/weather_forecast.md): forecast runs, why ECMWF IFS, which run is available at
+  prediction time t (zero latency vs realistic delay)
 - [assets/mrt.md](assets/mrt.md): MRT stations and exits, what each source covers, what to filter out
 - [assets/figures/overview_schema.png](assets/figures/overview_schema.png): how the datasets join
 - [assets/maps/taipei_stations.geojson](assets/maps/taipei_stations.geojson): map of all YouBike and weather stations
@@ -126,4 +142,5 @@ The schema figures are drawn by `python scripts/schema_graph.py` (edit the table
 dataset changes).
 
 MRT data in `data/mrt/osm.csv` is © OpenStreetMap contributors, available under the
-[ODbL](https://opendatacommons.org/licenses/odbl/).
+[ODbL](https://opendatacommons.org/licenses/odbl/). Forecast data is © Open-Meteo.com, available under
+[CC BY 4.0](https://open-meteo.com/en/licence) (model data: ECMWF IFS).
