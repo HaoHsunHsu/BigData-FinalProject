@@ -4,7 +4,7 @@ Planned outputs:
   bike_availability/          done   every availability record + day_of_week, one file per week
   bike_station.parquet        todo   one row per station + nearest MRT exit, school, weather station, forecast point
   mrt_station.parquet         done   one row per MRT exit / entrance
-  weather.parquet             todo   CODiS 466920 + low-altitude C0 stations, decoded
+  weather.parquet             done   CODiS 466920 + low-altitude C0 stations, decoded
   weather_forecast.parquet    todo   all ECMWF IFS runs
 
 bike_availability
@@ -37,6 +37,19 @@ mrt_station
   Columns: station_name, station_name_en, station_refs, lines, network (";" between several), station_lat,
   station_lon, exit_name, exit_lat, exit_lon, accessible (bool, empty if unknown), source (trtc / osm_entrance /
   osm_station). Distances to MRT use exit_lat / exit_lon. network: OSM's 桃園捷運 is written 桃園機場捷運 (same line A).
+
+weather
+  Input: data/weather/<City>/<StationID>/*.csv.gz (CODiS, see assets/weather.md) for 466920 and the C0 stations at
+  most 400 m high that are in service (the stations bike_station links to). One row per station and hour as served.
+  Every CODiS column is kept under its own name, except the flag columns (<column>f), with special codes decoded
+  as the CODiS website does (SpecialVal() in codis.cwa.gov.tw/Common/global.js):
+    Precipitation_Accumulation, PrecipitationDuration_Total   -9.8 (trace) -> 0, -9.5 (fault) -> missing
+    SunshineDuration_Total   -9.7 / -9.6 / -9.5 -> missing;  GlobalSolarRadiation_Accumulation   -9.95 / -9.97 / -9.91
+    TotalCloudAmount_*   -9.7;  *Direction*   999.9 (variable) -> missing;  any column: values below -90 -> missing
+  Added:
+    time                  end of the hour, timestamp Asia/Taipei; DataTime "23:59" becomes the next day's 00:00
+    precipitation_trace   bool, Precipitation_Accumulation was -9.8 (rain under 0.5 mm)
+  DataTime and PeakGust_MaximumTime are kept as text; units are as served (wind m/s).
 
 The raw files are never changed. Run from the project root:
   python scripts/process_data.py                                  # all outputs
@@ -306,6 +319,14 @@ M_PER_DEG_LAT = 110_574
 M_PER_DEG_LON = 111_320 * math.cos(math.radians(25.05))  # local metric projection, Taipei; error < 0.5 % here
 
 
+def weather_stations(data_dir: Path, city: str) -> pd.DataFrame:
+    """466920 and the C0 stations at most WEATHER_MAX_ALTITUDE_M high, in service ("option B")."""
+    ws = pd.read_csv(data_dir / "weather" / "stations.csv", dtype=str)
+    ws = ws[(ws["countryName"] == {"Taipei": "臺北市"}.get(city, city)) & ws["stationEndDate"].isna()]
+    return ws[(ws["stationID"] == "466920")
+              | (ws["stationID"].str.startswith("C0") & (ws["altitude"].astype(float) <= WEATHER_MAX_ALTITUDE_M))]
+
+
 def to_xy(lat, lon):
     return np.asarray(lon, dtype=float) * M_PER_DEG_LON, np.asarray(lat, dtype=float) * M_PER_DEG_LAT
 
@@ -519,10 +540,7 @@ def build_bike_station(data_dir: Path, out_dir: Path, city: str, limit: int | No
     st["school_distance_m"] = dist_all[np.arange(len(st)), order]
 
     # weather: nearest of 466920 + low-altitude C0 stations in service
-    ws = pd.read_csv(data_dir / "weather" / "stations.csv", dtype=str)
-    ws = ws[(ws["countryName"] == {"Taipei": "臺北市"}.get(city, city)) & ws["stationEndDate"].isna()]
-    ws = ws[(ws["stationID"] == "466920")
-            | (ws["stationID"].str.startswith("C0") & (ws["altitude"].astype(float) <= WEATHER_MAX_ALTITUDE_M))]
+    ws = weather_stations(data_dir, city)
     i, dist, _ = nearest_points(lat, lon, ws["latitude"].astype(float), ws["longitude"].astype(float))
     st["weather_station_id"] = ws["stationID"].to_numpy()[i]
     st["weather_station_name"] = ws["stationName"].to_numpy()[i]
@@ -542,8 +560,75 @@ def build_bike_station(data_dir: Path, out_dir: Path, city: str, limit: int | No
     print(f"bike_station: {len(st)} rows, {st.shape[1]} columns -> {out}")
 
 
+# ---------------------------------------------------------------- weather
+
+WEATHER_TEXT_COLUMNS = ("StationID", "DataTime", "PeakGust_MaximumTime")
+WEATHER_CODES = [  # (column name test, values that mean "no valid value"); trace rain is handled separately
+    (lambda c: c in ("Precipitation_Accumulation", "PrecipitationDuration_Total"), (-9.5,)),
+    (lambda c: c == "SunshineDuration_Total", (-9.7, -9.6, -9.5)),
+    (lambda c: c == "GlobalSolarRadiation_Accumulation", (-9.95, -9.97, -9.91)),
+    (lambda c: c.startswith("TotalCloudAmount"), (-9.7,)),
+    (lambda c: "Direction" in c, (999.9,)),
+]
+
+
+def decode_weather(d: pd.DataFrame) -> tuple[pd.DataFrame, dict]:
+    counts = {}
+    out = pd.DataFrame(index=d.index)
+    for c in d.columns:
+        if c in WEATHER_TEXT_COLUMNS:
+            out[c] = d[c]
+            continue
+        x = pd.to_numeric(d[c], errors="raise")
+        bad = x < -90
+        for test, codes in WEATHER_CODES:
+            if test(c):
+                bad |= x.isin(codes)
+        if c in ("Precipitation_Accumulation", "PrecipitationDuration_Total"):
+            trace = x == -9.8
+            if c == "Precipitation_Accumulation":
+                out["precipitation_trace"] = trace
+            if trace.any():
+                counts[f"{c} trace -> 0"] = int(trace.sum())
+            x = x.mask(trace, 0.0)
+        if bad.any():
+            counts[f"{c} -> missing"] = int(bad.sum())
+        out[c] = x.mask(bad)
+    return out, counts
+
+
+def build_weather(data_dir: Path, out_dir: Path, city: str, limit: int | None) -> None:
+    ids = sorted(weather_stations(data_dir, city)["stationID"])
+    frames = []
+    for sid in ids:
+        files = sorted((data_dir / "weather" / city / sid).glob("*.csv.gz"))[:limit]
+        if not files:
+            raise FileNotFoundError(f"no CODiS files for {sid}; run scripts/fetch_weather.py")
+        frames += [pd.read_csv(f, dtype=str) for f in files]
+    d = pd.concat(frames, ignore_index=True)
+    flags = [c for c in d.columns if c.endswith("f") and c[:-1] in d.columns]
+    d = d.drop(columns=flags)
+    dup = d.duplicated(["StationID", "DataTime"]).sum()
+    if dup:
+        raise ValueError(f"{dup} repeated (StationID, DataTime) rows")
+    w, counts = decode_weather(d)
+    # end of the hour; CODiS writes the last hour of a day as 23:59
+    w.insert(2, "time", pd.to_datetime(w["DataTime"]).dt.ceil("h").dt.tz_localize(TZ))
+    w = w.sort_values(["StationID", "time"]).reset_index(drop=True)
+
+    expected = pd.date_range(w["time"].min(), w["time"].max(), freq="h")
+    per = w.groupby("StationID")["time"].nunique()
+    out = out_dir / "weather.parquet"
+    out.parent.mkdir(parents=True, exist_ok=True)
+    w.to_parquet(out, index=False, compression=COMPRESSION)
+    print(f"  stations {ids}; {len(flags)} flag columns dropped; hours {w['time'].min()} .. {w['time'].max()}")
+    print(f"  hours per station: {per.to_dict()} (full range: {len(expected)})")
+    print(f"  decoded: {counts}")
+    print(f"weather: {len(w):,} rows, {w.shape[1]} columns -> {out}")
+
+
 BUILDERS = {"bike_availability": build_bike_availability, "mrt_station": build_mrt_station,
-            "bike_station": build_bike_station}
+            "bike_station": build_bike_station, "weather": build_weather}
 
 
 def main() -> int:
