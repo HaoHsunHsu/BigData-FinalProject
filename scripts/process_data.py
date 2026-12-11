@@ -2,10 +2,10 @@
 
 Planned outputs:
   bike_availability/          done   every availability record + day_of_week, one file per week
-  bike_station.parquet        todo   one row per station + nearest MRT exit, school, weather station, forecast point
+  bike_station.parquet        done   one row per station + nearest MRT exit, school, weather station, forecast point
   mrt_station.parquet         done   one row per MRT exit / entrance
   weather.parquet             done   CODiS 466920 + low-altitude C0 stations, decoded
-  weather_forecast.parquet    todo   all ECMWF IFS runs
+  weather_forecast.parquet    done   all ECMWF IFS runs
 
 bike_availability
   Input: data/ubike/availability/<City>/*.csv.gz (TDX, see assets/ubike.md). One output row per input row; the
@@ -50,6 +50,21 @@ weather
     time                  end of the hour, timestamp Asia/Taipei; DataTime "23:59" becomes the next day's 00:00
     precipitation_trace   bool, Precipitation_Accumulation was -9.8 (rain under 0.5 mm)
   DataTime and PeakGust_MaximumTime are kept as text; units are as served (wind m/s).
+
+weather_forecast
+  Input: data/weather_forecast/ecmwf_ifs/<YYYY-MM>/<run>.csv.gz (Open-Meteo single runs, see
+  assets/weather_forecast.md), runs 2025-11-29 00Z .. 2026-11-29 18Z. One row per run, point and forecast hour;
+  every run is kept, the run to use is chosen at feature time. Original column names and values, typed:
+    run_utc               timestamp UTC (run start)
+    time                  timestamp Asia/Taipei (served as local time); accumulations cover the hour before it
+    requested_latitude, requested_longitude   key to bike_station.forecast_lat / forecast_lon
+  Added:
+    run_time              run_utc in Asia/Taipei, comparable with time and the bike timestamps
+    lead_h                int8, hours from run_time to time (0..23)
+  At lead 0, precipitation, showers, weather_code and wind_gusts_10m are empty (the hour before the run).
+  Missing runs (4 a day expected) are listed in the build output; the build does not stop.
+  Run choice at prediction time t (assets/weather_forecast.md): zero latency = newest run with run_time <= t;
+  realistic = newest run with run_time + 6 h 12 min <= t (ECMWF's publication time). Units as served (wind km/h).
 
 The raw files are never changed. Run from the project root:
   python scripts/process_data.py                                  # all outputs
@@ -627,8 +642,54 @@ def build_weather(data_dir: Path, out_dir: Path, city: str, limit: int | None) -
     print(f"weather: {len(w):,} rows, {w.shape[1]} columns -> {out}")
 
 
+# ---------------------------------------------------------------- weather_forecast
+
+FC_MODEL = "ecmwf_ifs"
+FC_FIRST_RUN_DAY, FC_LAST_RUN_DAY = "2025-11-29", "2026-11-29"  # the day before the bike period, so its first hours
+FC_RUN_HOURS = (0, 6, 12, 18)                                   # have an earlier run
+
+
+def build_weather_forecast(data_dir: Path, out_dir: Path, city: str, limit: int | None) -> None:
+    src = data_dir / "weather_forecast" / FC_MODEL
+    expected = [pd.Timestamp(f"{d:%Y-%m-%d}T{h:02d}") for d in pd.date_range(FC_FIRST_RUN_DAY, FC_LAST_RUN_DAY)
+                for h in FC_RUN_HOURS]
+    have = {pd.Timestamp(f.name.removesuffix("Z.csv.gz")): f for f in src.glob("*/*Z.csv.gz")}
+    files = [have[r] for r in expected if r in have][:limit]
+    missing = [r for r in expected if r not in have]
+    if not files:
+        raise FileNotFoundError(f"no forecast runs in {src}; run scripts/fetch_weather_forecast.py")
+
+    fc = pd.concat([pd.read_csv(f, dtype={"run_utc": str, "time": str}) for f in files], ignore_index=True)
+    fc["run_utc"] = pd.to_datetime(fc["run_utc"]).dt.tz_localize("UTC")
+    fc["time"] = pd.to_datetime(fc["time"]).dt.tz_localize(TZ)
+    fc["run_time"] = fc["run_utc"].dt.tz_convert(TZ)
+    fc["lead_h"] = ((fc["time"] - fc["run_time"]) / pd.Timedelta(hours=1)).astype("int8")
+    key = ["run_utc", "requested_latitude", "requested_longitude", "time"]
+    dup = fc.duplicated(key).sum()
+    if dup:
+        raise ValueError(f"{dup} repeated {key} rows")
+    fc = fc.sort_values(key).reset_index(drop=True)
+
+    shape = fc.groupby("run_utc").agg(points=("requested_latitude", "size"))["points"].value_counts()
+    out = out_dir / "weather_forecast.parquet"
+    out.parent.mkdir(parents=True, exist_ok=True)
+    fc.to_parquet(out, index=False, compression=COMPRESSION)
+    print(f"  runs {len(files)} of {len(expected)} expected ({FC_FIRST_RUN_DAY} .. {FC_LAST_RUN_DAY}); rows per run {shape.to_dict()}")
+    print(f"  lead_h {fc['lead_h'].min()}..{fc['lead_h'].max()}; points {fc.groupby(['requested_latitude', 'requested_longitude']).ngroups}")
+    if missing:
+        runs = pd.Series(missing)
+        spans = (runs.diff() != pd.Timedelta(hours=6)).cumsum()
+        text = ", ".join(f"{g.iloc[0]:%Y-%m-%dT%H}Z" + (f"..{g.iloc[-1]:%Y-%m-%dT%H}Z ({len(g)})" if len(g) > 1 else "")
+                         for _, g in runs.groupby(spans))
+        print(f"  MISSING {len(missing)} runs: {text}")
+    else:
+        print("  no missing runs")
+    print(f"weather_forecast: {len(fc):,} rows, {fc.shape[1]} columns -> {out}")
+
+
 BUILDERS = {"bike_availability": build_bike_availability, "mrt_station": build_mrt_station,
-            "bike_station": build_bike_station, "weather": build_weather}
+            "bike_station": build_bike_station, "weather": build_weather,
+            "weather_forecast": build_weather_forecast}
 
 
 def main() -> int:
