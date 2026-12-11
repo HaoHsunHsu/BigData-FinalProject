@@ -23,6 +23,27 @@ so the dataset docs ([ubike.md](ubike.md), [weather.md](weather.md), [weather_fo
 
 All timestamps are time-zone aware: `Asia/Taipei`, except `weather_forecast.run_utc` (UTC).
 
+## What is known at time *t*
+
+A prediction made at time *t* may only use data that could have been obtained before *t*. The files keep the whole
+year side by side and do **not** enforce this: every row is there, whether or not it was known at *t*. The facts
+below say when each piece of data became available; how to use them (which margin, which columns) is up to each
+team.
+
+| Data | Available from | Notes |
+|---|---|---|
+| `bike_availability` record | `SrcUpdateTime` at the operator, `UpdateTime` at TDX | `UpdateTime` − `SrcUpdateTime`: median 34 s (Dec 2025) / 53 s (Oct 2026), 99 % within about 1 min, a few up to hours. A record counts as known at *t* only if its time (by whichever of the two you choose) is ≤ *t*. Targets at *t* + 15/30/60 min are future records |
+| `day_of_week` | always | derived from the record's own time |
+| `bike_station` version | its `valid_from` date | TDX serves station info per day. `valid_to`, later versions and stations that open after *t* are future information (e.g. a capacity change on a later date) |
+| `mrt_station`, school columns of `bike_station` | snapshots of 2026-12-04 (MRT) and 2026-12-10 (schools) | taken after the bike period; they describe the network and schools as of December 2026 and are used for the whole year. No opening dates are recorded |
+| `weather` row | its `time` at the earliest (end of the hour it covers) | the observation describes the hour before `time`. CWA's real-time publication delay is not recorded in this data. A `-999.6` hour (missing) has its rain counted into a later hour's value |
+| `weather_forecast` run | `run_time` + **6 h 12 min** | ECMWF's publication time ([weather_forecast.md](weather_forecast.md)). A run whose `run_time` ≤ *t* but is not yet published at *t* was not obtainable at *t*; `weather_forecast.md` calls using it the "zero latency" assumption |
+| `is_holiday` (not added yet) | in advance | the government publishes the yearly calendar beforehand |
+
+Processing added no information across time: no filling, smoothing, scaling or statistics over the year. Code
+decoding looks only at each value, and duplicate removal drops only exact copies of a row. The one exception is
+`bike_station`: grouping days into versions gives each version a `valid_to` (see the table).
+
 ## How the files join
 
 | From | To | Key |
