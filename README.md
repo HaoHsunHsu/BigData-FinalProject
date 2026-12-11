@@ -1,7 +1,9 @@
 # Big Data Final Project – YouBike, Weather, Forecasts & MRT
 
 Historical YouBike station availability (TDX), hourly weather observations (CWA CODiS) and archived hourly weather
-forecasts (ECMWF IFS via Open-Meteo) for Taipei, plus MRT station and exit locations (data.taipei, OpenStreetMap).
+forecasts (ECMWF IFS via Open-Meteo) for Taipei, plus MRT station and exit locations (data.taipei, OpenStreetMap)
+and school locations (OpenStreetMap, data.taipei). `scripts/process_data.py` turns them into five Parquet files for
+feature engineering ([assets/processed.md](assets/processed.md)).
 
 ## Project layout
 
@@ -15,6 +17,7 @@ forecasts (ECMWF IFS via Open-Meteo) for Taipei, plus MRT station and exit locat
 │   ├── weather.md                      weather dataset: columns, special values, station types
 │   ├── weather_forecast.md             forecast dataset: model choice, columns, which run is available at t
 │   ├── mrt.md                          MRT dataset: sources, coverage, columns, quirks
+│   ├── processed.md                    the five processed Parquet files: columns, joins, what was decoded
 │   ├── codis-readme.pdf                CODiS observation data description (official)
 │   ├── figures/                        schema graphs (ubike, weather, mrt, overview) .png/.pdf
 │   └── maps/                           station maps: PNG + GeoJSON (interactive on GitHub)
@@ -32,9 +35,19 @@ forecasts (ECMWF IFS via Open-Meteo) for Taipei, plus MRT station and exit locat
 │   │   └── raw/                        JSON responses as received
 │   │       ├── station_list.json.gz
 │   │       └── <City>/<StationID>/<start>_<end>.json.gz
-│   └── weather_forecast/
-│       ├── ecmwf_ifs/<YYYY-MM>/<run>.csv.gz      one model run (e.g. 2026-08-10T00Z): 20 points x 24 h
-│       └── raw/ecmwf_ifs/<YYYY-MM>/<run>.json.gz JSON responses as received
+│   ├── weather_forecast/
+│   │   ├── ecmwf_ifs/<YYYY-MM>/<run>.csv.gz      one model run (e.g. 2026-08-10T00Z): 20 points x 24 h
+│   │   └── raw/ecmwf_ifs/<YYYY-MM>/<run>.json.gz JSON responses as received
+│   ├── school/
+│   │   ├── osm.csv                     OSM schools and universities (tags; outlines in raw/)
+│   │   ├── taipei_codes.csv            official Taipei school list with levels
+│   │   └── raw/                        downloads as received, per fetch date
+│   └── processed/                      output of process_data.py (see assets/processed.md)
+│       ├── bike_availability/<first>_<last>.parquet   one file per week
+│       ├── bike_station.parquet
+│       ├── mrt_station.parquet
+│       ├── weather.parquet
+│       └── weather_forecast.parquet
 ├── notebooks/
 │   ├── mrt.ipynb                       check and map the MRT files, preview distance-to-MRT features
 │   ├── ubike.ipynb                     load availability + station info -> merged_df
@@ -42,9 +55,11 @@ forecasts (ECMWF IFS via Open-Meteo) for Taipei, plus MRT station and exit locat
 │   └── weather_forecast.ipynb          load forecast runs, pick the run available at t, compare with CODiS
 └── scripts/
     ├── fetch_mrt.py                    download MRT locations from data.taipei and OpenStreetMap
+    ├── fetch_school.py                 download school locations (OSM) and the Taipei school list
     ├── fetch_ubike.py                  download YouBike data from TDX
     ├── fetch_weather.py                download weather data from CODiS
     ├── fetch_weather_forecast.py       download ECMWF IFS forecast runs from Open-Meteo
+    ├── process_data.py                 build data/processed/ from the downloads
     ├── schema_graph.py                 draw assets/figures/*_schema.{png,pdf}
     └── station_map.py                  draw assets/maps/ (PNG, GeoJSON) and the map in weather.md
 ```
@@ -74,15 +89,16 @@ snapshot of 2026-12-04, so the notebooks run right after cloning:
 - `data/weather/Taipei/<StationID>/2025-11-30_2025-12-06.csv.gz` for 15 stations, with their raw JSON, plus
   `data/weather/stations.csv` (< 1 MB in total)
 - `data/mrt/trtc_exits.csv` and `data/mrt/osm.csv` (0.2 MB in total)
+- `data/school/osm.csv` and `data/school/taipei_codes.csv`, snapshot of 2026-12-10, with their raw downloads
 
-The forecast runs are not included (`weather_forecast.ipynb` needs them): fetch them as below. The rest of
-`data/` is ignored by git. Download more with the fetchers below.
+The forecast runs and `data/processed/` are not included (`weather_forecast.ipynb` needs the runs): fetch and
+build them as below, or get the processed files from the team. The rest of `data/` is ignored by git.
 
 ## Download data
 
 Run the scripts from the project root with the environment active. Fetch YouBike and weather data in 7-day
 batches. Files that already exist are skipped, so a batch can be re-run after an error. `--overwrite` downloads
-them again. The MRT data is static: fetch it once. Each run replaces its two CSVs. Forecast runs are rate-limited:
+them again. The MRT and school data are static: fetch them once. Each run replaces its two CSVs. Forecast runs are rate-limited:
 one session fetches about 450 runs (about 2 hours), then run the same command again the next day to continue.
 
 ```bash
@@ -97,6 +113,9 @@ python scripts/fetch_weather_forecast.py --start_day 2025-11-29 --end_day 2026-1
 
 # MRT: station and exit locations (no key, no dates)
 python scripts/fetch_mrt.py
+
+# Schools: OSM locations and campus outlines + official Taipei school list (no key, no dates)
+python scripts/fetch_school.py
 ```
 
 | | YouBike (`fetch_ubike.py`) | Weather (`fetch_weather.py`) | Forecast (`fetch_weather_forecast.py`) |
@@ -113,6 +132,32 @@ Run `python scripts/<script>.py --help` for all options.
 **Rule for the fetchers:** they store the data as the source serves it. The CSV may be a conversion of the
 response, but no value is changed, filled or decoded. Cleaning (missing-value codes, time fixes, unit or type
 conversions) happens later, in the processing step.
+
+## Process the data
+
+`scripts/process_data.py` builds the five files in `data/processed/` from the downloads, for the bike period
+2025-11-30 .. 2026-11-29. It types the columns, decodes the documented special codes and links the tables
+(nearest MRT exit, school, weather station and forecast point for each bike station). Nothing is filled or
+resampled; feature engineering starts from these files.
+
+```bash
+python scripts/process_data.py                                    # all five
+python scripts/process_data.py --outputs weather weather_forecast  # some of them
+python scripts/process_data.py --limit 2 --out_dir /tmp/test       # quick test on the first files
+```
+
+| File | One row per | Rows |
+|---|---|---|
+| `bike_availability/` | availability record, + `day_of_week` (0 = Sunday); one file per week | 297 M |
+| `bike_station.parquet` | station version (+ nearest MRT exit, schools by level, weather station, forecast point) | 2,044 |
+| `mrt_station.parquet` | MRT exit or entrance | 459 |
+| `weather.parquet` | weather station and hour (466920 + 8 low-altitude C0 stations), decoded | 78,840 |
+| `weather_forecast.parquet` | forecast run, grid point and forecast hour (+ `run_time`, `lead_h`) | 702,240 |
+
+Building everything takes about 5 minutes and up to 8 GB of memory (the weekly bike files).
+`bike_station` reads `mrt_station.parquet`, so build `mrt_station` first (the default order does). A week of the
+every-minute bike data needs about 4 GB to load: read a few weeks at a time. See
+[assets/processed.md](assets/processed.md) for every column and how the files join.
 
 ## Look at the data
 
@@ -135,12 +180,13 @@ Read these before processing. They define every column and list the codes and qu
 - [assets/weather_forecast.md](assets/weather_forecast.md): forecast runs, why ECMWF IFS, which run is available at
   prediction time t (zero latency vs realistic delay)
 - [assets/mrt.md](assets/mrt.md): MRT stations and exits, what each source covers, what to filter out
+- [assets/processed.md](assets/processed.md): the processed Parquet files, how they join, what was decoded
 - [assets/figures/overview_schema.png](assets/figures/overview_schema.png): how the datasets join
 - [assets/maps/taipei_stations.geojson](assets/maps/taipei_stations.geojson): map of all YouBike and weather stations
 
 The schema figures are drawn by `python scripts/schema_graph.py` (edit the table lists in the script when a
 dataset changes).
 
-MRT data in `data/mrt/osm.csv` is © OpenStreetMap contributors, available under the
+MRT data in `data/mrt/osm.csv` and school data in `data/school/osm.csv` are © OpenStreetMap contributors, available under the
 [ODbL](https://opendatacommons.org/licenses/odbl/). Forecast data is © Open-Meteo.com, available under
 [CC BY 4.0](https://open-meteo.com/en/licence) (model data: ECMWF IFS).
