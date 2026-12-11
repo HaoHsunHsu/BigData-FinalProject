@@ -53,7 +53,9 @@ python scripts/fetch_weather_forecast.py --start_day 2025-11-29 --end_day 2026-1
 | `ecmwf_ifs/<YYYY-MM>/<run>.csv.gz` | One run: 20 points × 24 hours = 480 rows (columns below). `<run>` = run start in UTC, e.g. `2026-08-10T00Z` |
 | `raw/ecmwf_ifs/<YYYY-MM>/<run>.json.gz` | The API response, byte for byte (a list, one object per point, with `hourly_units`) |
 
-Fetched so far: runs 2026-08-10T00Z .. 2026-11-29T18Z, 448 runs, none missing, about 7 MB in total.
+Fetched: runs 2025-11-29T00Z .. 2026-11-29T18Z, 1,463 of 1,464 runs, about 12 MB in total (CSV). One run is
+not in Open-Meteo's archive: **2026-06-10T12Z** (the API answers "not available"; re-fetching does not help).
+For those hours the run-choice rules below fall back to the 06Z run of the same day.
 
 ## Columns
 
